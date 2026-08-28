@@ -32,6 +32,7 @@
 
 #include <gui/screen/initial/screen_crash_dump.hpp>
 #include <gui/screen/initial/screen_print_readiness.hpp>
+#include "screen_decode_benchmark.hpp"
 #include <gui/screen/initial/screen_initial_network_setup.hpp>
 #include <gui/screen_printer_setup.hpp>
 #include <gui/screen/initial/screen_welcome.hpp>
@@ -132,6 +133,13 @@ void init_screens() {
     Screens::Init(ScreenFactory::Screen<ScreenSplash>);
 
     Screens::Access()->PushBeforeCurrent(ScreenFactory::Screen<screen_home_data_t>);
+
+    // G-code decode benchmark (experiment): when a plan file is on the USB
+    // stick, show the progress screen on top of everything. Placed before the
+    // power-panic / developer early-returns so it takes priority when active.
+    if (ScreenDecodeBenchmark::should_show()) {
+        Screens::Access()->PushBeforeCurrent(ScreenFactory::Screen<ScreenDecodeBenchmark>);
+    }
 
 #if HAS_POWER_PANIC()
     // don't present any screen or wizard if there is a powerpanic pending

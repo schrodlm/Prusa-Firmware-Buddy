@@ -8,10 +8,13 @@
 #include <gcode/gcode_reader_any.hpp>
 #include <config_store/store_instance.hpp>
 #include <logging/log.hpp>
+#include <freertos/mutex.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 LOG_COMPONENT_DEF(DecodeBenchmark, logging::Severity::info);
 
@@ -22,7 +25,71 @@ namespace {
 /// Handle of the benchmark task. Set once at spawn, read by the FatFS read
 /// handler to scope I/O timing to this task's own reads.
 TaskHandle_t bench_task_handle = nullptr;
+
+// --- Progress state, read by the GUI screen ------------------------------
+// The numbers are carried in two 32-bit atomics, each guaranteed lock-free on
+// the Cortex-M4, so the GUI can read them without a lock:
+//   counts  = (done << 16) | total
+//   elapsed = elapsed_s with the top two bits used as active/finished flags
+// The filename can't fit an atomic, so it is guarded by a mutex; it is only
+// written between measured passes, so contention is negligible.
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+std::atomic<uint32_t> bench_counts { 0 };
+std::atomic<uint32_t> bench_elapsed_flags { 0 };
+
+constexpr uint32_t FLAG_ACTIVE = 1u << 31;
+constexpr uint32_t FLAG_FINISHED = 1u << 30;
+constexpr uint32_t ELAPSED_MASK = (1u << 30) - 1;
+
+freertos::Mutex bench_file_mutex;
+char bench_current_file[96] = {}; // guarded by bench_file_mutex
+
+uint32_t bench_start_tick_ms = 0; // set when the first run begins
+
+void progress_set(uint16_t done, uint16_t total, bool active, bool finished) {
+    const uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    const uint32_t elapsed_s = bench_start_tick_ms ? (now - bench_start_tick_ms) / 1000u : 0u;
+    bench_counts.store((static_cast<uint32_t>(done) << 16) | total);
+    bench_elapsed_flags.store((elapsed_s & ELAPSED_MASK)
+        | (active ? FLAG_ACTIVE : 0u)
+        | (finished ? FLAG_FINISHED : 0u));
+}
+
+void progress_set_file(const char *name) {
+    std::lock_guard lock(bench_file_mutex);
+    strlcpy(bench_current_file, name, sizeof bench_current_file);
+}
 } // namespace
+
+DecodeBenchmarkProgress decode_benchmark_progress_get() {
+    const uint32_t counts = bench_counts.load();
+    const uint32_t ef = bench_elapsed_flags.load();
+    DecodeBenchmarkProgress p;
+    p.done = static_cast<uint16_t>(counts >> 16);
+    p.total = static_cast<uint16_t>(counts & 0xffff);
+    p.elapsed_s = ef & ELAPSED_MASK;
+    p.active = (ef & FLAG_ACTIVE) != 0;
+    p.finished = (ef & FLAG_FINISHED) != 0;
+    return p;
+}
+
+size_t decode_benchmark_current_file(char *out, size_t out_size) {
+    if (out_size == 0) {
+        return 0;
+    }
+    std::lock_guard lock(bench_file_mutex);
+    strlcpy(out, bench_current_file, out_size);
+    return strlen(out);
+}
+
+bool decode_benchmark_plan_present() {
+    FILE *f = fopen("/usb/bench_plan.txt", "r");
+    if (f) {
+        fclose(f);
+        return true;
+    }
+    return false;
+}
 
 extern "C" uint32_t decode_benchmark_now() {
     return DWT->CYCCNT;
@@ -61,8 +128,8 @@ struct CellState {
     char file[96] = {};
     int crc = 0;
     uint32_t recorded = 0; ///< rows already in the CSV at startup
-    uint32_t done = 0;     ///< valid rows for this cell so far (>= recorded)
-    uint32_t seen = 0;     ///< plan lines reached for this cell this session
+    uint32_t done = 0; ///< valid rows for this cell so far (>= recorded)
+    uint32_t seen = 0; ///< plan lines reached for this cell this session
 };
 CellState cells[MAX_RUN_KINDS];
 
@@ -209,6 +276,29 @@ void append_result(const char *file, int crc, uint32_t rep, const PassResult &r)
     fclose(f); // per-row close = flushed to the stick, crash-safe
 }
 
+/// Counts the runs (non-comment lines) in the plan, for the progress
+/// denominator and ETA.
+uint16_t count_plan_runs() {
+    FILE *f = fopen(PLAN_PATH, "r");
+    if (!f) {
+        return 0;
+    }
+    uint16_t n = 0;
+    char line[192];
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
+            continue;
+        }
+        char file[96];
+        int crc;
+        if (sscanf(line, "%95s %d", file, &crc) == 2) {
+            ++n;
+        }
+    }
+    fclose(f);
+    return n;
+}
+
 void bench_task(void *) {
     // Wait for USB + plan file; leave quietly if this is a normal boot.
     FILE *plan = nullptr;
@@ -226,6 +316,11 @@ void bench_task(void *) {
     const bool saved_verify_gcode = config_store().verify_gcode.get();
 
     scan_existing_results();
+
+    const uint16_t total_runs = count_plan_runs();
+    uint16_t done_runs = 0;
+    bench_start_tick_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    progress_set(0, total_runs, true, false);
 
     char line[192];
     while (fgets(line, sizeof line, plan)) {
@@ -251,8 +346,14 @@ void bench_task(void *) {
         // cell's skip window and drop a good run.
         ++cell->seen;
         if (cell->seen <= cell->recorded) {
-            continue; // this repetition was recorded before a reboot
+            // Already recorded before a reboot; counts toward progress so the
+            // ETA and bar reflect resumed campaigns correctly.
+            ++done_runs;
+            progress_set(done_runs, total_runs, true, false);
+            continue;
         }
+
+        progress_set_file(file);
 
         config_store().verify_gcode.set(crc != 0);
 
@@ -274,11 +375,15 @@ void bench_task(void *) {
             continue;
         }
         append_result(file, crc, ++cell->done, r);
+        ++done_runs;
+        progress_set(done_runs, total_runs, true, false);
     }
     fclose(plan);
 
     // Restore the user's setting.
     config_store().verify_gcode.set(saved_verify_gcode);
+
+    progress_set(done_runs, total_runs, false, true);
 
     if (FILE *f = fopen(FINISHED_PATH, "w")) {
         fprintf(f, "done\n");
