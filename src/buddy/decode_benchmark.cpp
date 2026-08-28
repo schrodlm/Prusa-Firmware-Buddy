@@ -18,6 +18,13 @@
 
 LOG_COMPONENT_DEF(DecodeBenchmark, logging::Severity::info);
 
+// The display task. We suspend it for the duration of each measured pass so
+// GUI rendering (which runs at a higher priority than this task) cannot
+// preempt the DWT-timed getc loop and inflate cycles_total. Suspending the
+// display task is the established pattern in this codebase (see
+// led_manager.cpp / power_panic.cpp).
+extern osThreadId displayTaskHandle;
+
 volatile bool decode_benchmark_io_timing = false;
 volatile uint64_t decode_benchmark_io_cycles = 0;
 
@@ -36,6 +43,14 @@ TaskHandle_t bench_task_handle = nullptr;
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
 std::atomic<uint32_t> bench_counts { 0 };
 std::atomic<uint32_t> bench_elapsed_flags { 0 };
+
+// Set true by the bench task once it has actually opened the plan file. The
+// GUI cannot detect the plan itself at boot: the screen is created early in
+// gui_run(), long before the USB stick is mounted (the mount happens
+// asynchronously on the USB HOST_USER_CLASS_ACTIVE callback), so a boot-time
+// fopen("/usb/...") would return null and the screen would never appear. The
+// bench task waits for the mount and publishes this flag instead.
+std::atomic<bool> bench_plan_present_flag { false };
 
 constexpr uint32_t FLAG_ACTIVE = 1u << 31;
 constexpr uint32_t FLAG_FINISHED = 1u << 30;
@@ -83,12 +98,10 @@ size_t decode_benchmark_current_file(char *out, size_t out_size) {
 }
 
 bool decode_benchmark_plan_present() {
-    FILE *f = fopen("/usb/bench_plan.txt", "r");
-    if (f) {
-        fclose(f);
-        return true;
-    }
-    return false;
+    // Reads the flag the bench task sets once it has opened the plan file.
+    // Does NOT fopen here: at boot the USB volume is not yet mounted, so a
+    // direct fopen would spuriously report "no plan" (see the flag's comment).
+    return bench_plan_present_flag.load();
 }
 
 extern "C" uint32_t decode_benchmark_now() {
@@ -177,6 +190,16 @@ PassResult run_pass(const char *path) {
     decode_benchmark_io_cycles = 0;
     decode_benchmark_io_timing = true;
 
+    // Suspend the display task for the whole measured stream so GUI rendering
+    // (higher priority than this task) cannot preempt the DWT-timed getc loop
+    // and bill its cycles into cycles_total. The screen updates only between
+    // passes anyway, so freezing it during a pass is invisible to the user and
+    // keeps the screen out of the counted time, as required. Must be resumed on
+    // every exit path below.
+    if (displayTaskHandle) {
+        osThreadSuspend(displayTaskHandle);
+    }
+
     bool eof = false;
     while (!eof) {
         char first = 0;
@@ -191,6 +214,9 @@ PassResult run_pass(const char *path) {
             }
             if (r != IGcodeReader::Result_t::RESULT_OK) {
                 decode_benchmark_io_timing = false;
+                if (displayTaskHandle) {
+                    osThreadResume(displayTaskHandle);
+                }
                 return res; // ok stays false -> pass not recorded, will retry
             }
             if (c == '\n') {
@@ -208,6 +234,9 @@ PassResult run_pass(const char *path) {
     }
 
     decode_benchmark_io_timing = false;
+    if (displayTaskHandle) {
+        osThreadResume(displayTaskHandle);
+    }
     // cycles_io is accumulated only for this task's reads, so it should be a
     // subset of cycles_total. Clamp defensively so a stray edge case can
     // never produce io > total (which the analyzer would otherwise reject).
@@ -310,6 +339,11 @@ void bench_task(void *) {
         vTaskDelete(nullptr);
         return;
     }
+
+    // Plan opened: the USB stick is mounted and a campaign is queued. Publish
+    // this so the GUI screen (which could not see the plan at boot, before the
+    // async mount) knows to show itself on its next poll.
+    bench_plan_present_flag.store(true);
 
     // Snapshot the user's CRC-verification setting so it can be restored;
     // the benchmark toggles it per run.

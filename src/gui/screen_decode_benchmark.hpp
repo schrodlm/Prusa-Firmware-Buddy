@@ -25,6 +25,7 @@ class ScreenDecodeBenchmark : public screen_t {
     uint16_t last_done = 0xffff;
     uint16_t last_total = 0xffff;
     uint32_t last_elapsed_s = 0xffffffff;
+    bool last_finished = false;
     char last_file[96] = {};
 
 public:

@@ -1,6 +1,7 @@
 /// @file See screen_decode_benchmark.hpp.
 #include "screen_decode_benchmark.hpp"
 
+#include "ScreenHandler.hpp"
 #include <guiconfig/guiconfig.h>
 #include <buddy/decode_benchmark.hpp>
 
@@ -62,10 +63,20 @@ bool ScreenDecodeBenchmark::should_show() {
 }
 
 void ScreenDecodeBenchmark::windowEvent(window_t *sender, GUI_event_t event, void *param) {
-    if (event == GUI_event_t::LOOP) {
+    switch (event) {
+    case GUI_event_t::LOOP:
         refresh();
-    } else {
+        break;
+    case GUI_event_t::CLICK:
+        // Give the user a way out: an encoder click closes the screen and
+        // returns to home. Without this the screen is a dead-end (all child
+        // widgets are non-interactive and the menu timeout is off). Mirrors
+        // screen_messages_data_t, which closes the same way.
+        Screens::Access()->Close();
+        break;
+    default:
         screen_t::windowEvent(sender, event, param);
+        break;
     }
 }
 
@@ -82,10 +93,13 @@ void ScreenDecodeBenchmark::refresh() {
         text_file.Invalidate();
     }
 
-    // Count + progress bar.
-    if (p.done != last_done || p.total != last_total) {
+    // Count + progress bar. Also react to the finished transition, which can
+    // arrive without done/total changing (the final publish only flips the
+    // flag), so the bar and DONE label still update.
+    if (p.done != last_done || p.total != last_total || p.finished != last_finished) {
         last_done = p.done;
         last_total = p.total;
+        last_finished = p.finished;
         if (p.finished) {
             snprintf(count_buffer, sizeof count_buffer, "DONE  %u / %u", p.done, p.total);
         } else {
@@ -93,7 +107,13 @@ void ScreenDecodeBenchmark::refresh() {
         }
         text_count.SetText(string_view_utf8::MakeRAM(count_buffer));
         text_count.Invalidate();
-        progress.set_progress_percent(p.total ? (100.0f * p.done / p.total) : 0.0f);
+        // Force the bar full once the campaign is finished. Some runs (e.g. an
+        // AES file keyed for another printer, or a zero-command file) fail and
+        // are intentionally skipped, so done can be < total at completion; the
+        // bar would otherwise sit at e.g. 99.3% and look stuck. finished means
+        // the plan is fully processed, so 100% is correct.
+        progress.set_progress_percent(
+            p.finished ? 100.0f : (p.total ? (100.0f * p.done / p.total) : 0.0f));
     }
 
     // ETA: extrapolate from elapsed / done.
