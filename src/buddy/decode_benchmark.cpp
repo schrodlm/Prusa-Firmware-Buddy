@@ -248,18 +248,85 @@ PassResult run_pass(const char *path) {
     return res;
 }
 
+/// Formats a uint64_t as decimal into `buf` (which must hold at least 21
+/// bytes: 20 digits for UINT64_MAX plus a NUL) and returns `buf`. Hand-rolled
+/// because this firmware's fprintf/sprintf(FILE*) route to newlib-nano, whose
+/// reduced printf does NOT support the `ll` length modifier — `%llu` there
+/// prints the literal "lu" instead of digits. (The bundled long-long-capable
+/// printf is only defsym-aliased onto snprintf/printf, not fprintf; see
+/// lib/AddPrintf.cmake.) So the 64-bit CSV fields are formatted by hand and
+/// the format string below uses only nano-safe conversions.
+const char *u64_to_dec(uint64_t v, char *buf) {
+    char tmp[21];
+    int i = 0;
+    do {
+        tmp[i++] = static_cast<char>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0);
+    int j = 0;
+    while (i > 0) {
+        buf[j++] = tmp[--i];
+    }
+    buf[j] = '\0';
+    return buf;
+}
+
+/// Parses a run of decimal digits at *pp into *out, advancing *pp past them.
+/// Returns false if no digit is present. Mirrors u64_to_dec so the CSV
+/// round-trips without relying on newlib-nano's missing `%llu` scanf support.
+bool parse_u64(const char **pp, uint64_t *out) {
+    const char *p = *pp;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + static_cast<uint64_t>(*p - '0');
+        ++p;
+    }
+    *pp = p;
+    *out = v;
+    return true;
+}
+
 /// A results line is "complete" only if it is newline-terminated and all six
 /// fields parse. A torn final line from a power cut fails this and is not
-/// counted, so the interrupted run is retried.
+/// counted, so the interrupted run is retried. The two 64-bit cycle fields are
+/// parsed by hand (see u64_to_dec) because newlib-nano's sscanf cannot read
+/// `%llu`; only the first four fields go through sscanf.
 bool parse_result_line(const char *line, bool has_newline, char *file_out, int *crc_out) {
     if (!has_newline) {
         return false;
     }
     unsigned rep, commands;
-    unsigned long long total, io;
-    return sscanf(line, "%95[^,],%d,%u,%u,%llu,%llu",
-               file_out, crc_out, &rep, &commands, &total, &io)
-        == 6;
+    if (sscanf(line, "%95[^,],%d,%u,%u", file_out, crc_out, &rep, &commands) != 4) {
+        return false;
+    }
+    // Walk past the first four comma-separated fields to reach cycles_total,
+    // rather than %n (avoids relying on newlib-nano's scanf %n support).
+    const char *p = line;
+    for (int commas = 0; commas < 4; ++commas) {
+        p = strchr(p, ',');
+        if (p == nullptr) {
+            return false;
+        }
+        ++p;
+    }
+    uint64_t total, io;
+    if (!parse_u64(&p, &total)) {
+        return false;
+    }
+    if (*p++ != ',') {
+        return false;
+    }
+    if (!parse_u64(&p, &io)) {
+        return false;
+    }
+    // Must terminate cleanly right after cycles_io (optional CR then LF).
+    if (*p == '\r') {
+        ++p;
+    }
+    return *p == '\n';
 }
 
 /// Seeds each cell's `recorded` count from the existing results CSV, so a
@@ -297,11 +364,16 @@ void append_result(const char *file, int crc, uint32_t rep, const PassResult &r)
     if (ftell(f) == 0) {
         fprintf(f, "file,crc,rep,commands,cycles_total,cycles_io\n");
     }
-    fprintf(f, "%s,%d,%lu,%lu,%llu,%llu\n",
+    // cycles_total/cycles_io are 64-bit and must be formatted by hand:
+    // fprintf() here routes to newlib-nano, which prints "%llu" as the literal
+    // "lu" (no long-long support). See u64_to_dec.
+    char total_buf[21];
+    char io_buf[21];
+    fprintf(f, "%s,%d,%lu,%lu,%s,%s\n",
         file, crc, static_cast<unsigned long>(rep),
         static_cast<unsigned long>(r.commands),
-        static_cast<unsigned long long>(r.cycles_total),
-        static_cast<unsigned long long>(r.cycles_io));
+        u64_to_dec(r.cycles_total, total_buf),
+        u64_to_dec(r.cycles_io, io_buf));
     fclose(f); // per-row close = flushed to the stick, crash-safe
 }
 
