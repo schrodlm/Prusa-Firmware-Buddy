@@ -32,6 +32,7 @@
 
 #include <gui/screen/initial/screen_crash_dump.hpp>
 #include <gui/screen/initial/screen_print_readiness.hpp>
+#include "screen_decode_benchmark.hpp"
 #include <gui/screen/initial/screen_initial_network_setup.hpp>
 #include <gui/screen_printer_setup.hpp>
 #include <gui/screen/initial/screen_welcome.hpp>
@@ -132,6 +133,12 @@ void init_screens() {
     Screens::Init(ScreenFactory::Screen<ScreenSplash>);
 
     Screens::Access()->PushBeforeCurrent(ScreenFactory::Screen<screen_home_data_t>);
+
+    // Note: the G-code decode benchmark (experiment) progress screen is NOT
+    // pushed here. Its plan file lives on the USB stick, which is mounted
+    // asynchronously well after init_screens() runs, so should_show() is still
+    // false at this point. Instead the main GUI loop (gui_run) polls
+    // should_show() and opens the screen once the bench task confirms the plan.
 
 #if HAS_POWER_PANIC()
     // don't present any screen or wizard if there is a powerpanic pending
@@ -265,6 +272,16 @@ void gui_run(void) {
     // TODO make some kind of registration
     while (1) {
         gui::StartLoop();
+
+        // G-code decode benchmark (experiment): the plan file appears only
+        // after the USB stick is mounted (asynchronously, after boot), so the
+        // screen cannot be pushed in init_screens(). Poll here on the GUI task
+        // and open it exactly once when the bench task confirms a plan.
+        static bool decode_benchmark_screen_opened = false;
+        if (!decode_benchmark_screen_opened && ScreenDecodeBenchmark::should_show()) {
+            decode_benchmark_screen_opened = true;
+            Screens::Access()->Open(ScreenFactory::Screen<ScreenDecodeBenchmark>);
+        }
 
         Screens::Access()->Loop();
         DialogHandler::Access().Loop();

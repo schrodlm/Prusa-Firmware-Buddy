@@ -12,6 +12,7 @@ target_sources(
           filesystem_semihosting.cpp
           libsysbase_syscalls.cpp
           littlefs_internal.cpp
+          decode_benchmark.cpp
           logging.cpp
           lwip.cpp
           main.cpp

@@ -316,7 +316,7 @@ static ssize_t write_r(struct _reent *r, void *fileStruct, const char *ptr, size
     return bytes_written;
 }
 
-static ssize_t read_r(struct _reent *r, void *fileStruct, char *ptr, size_t len) {
+static ssize_t read_r_impl(struct _reent *r, void *fileStruct, char *ptr, size_t len) {
     PREPARE_FIL_EX(f, static_cast<FIL_EX *>(fileStruct));
     FRESULT result;
     UINT bytes_read;
@@ -339,6 +339,28 @@ static ssize_t read_r(struct _reent *r, void *fileStruct, char *ptr, size_t len)
     }
 
     return bytes_read;
+}
+
+// Decode benchmark instrumentation (see src/buddy/decode_benchmark.hpp):
+// while a measured pass is running, this task's FatFS read time is
+// accumulated so storage I/O can be separated from decode CPU cost. The
+// accounting is scoped to the benchmark task's own reads: reads issued by
+// other tasks (GUI, Connect, media) on the shared /usb device must not be
+// misattributed into cycles_io, or the CPU/IO split is corrupted and the
+// analysis can be aborted by an io > total row.
+extern volatile bool decode_benchmark_io_timing;
+extern volatile uint64_t decode_benchmark_io_cycles;
+extern "C" uint32_t decode_benchmark_now();
+extern "C" int decode_benchmark_is_bench_task();
+
+static ssize_t read_r(struct _reent *r, void *fileStruct, char *ptr, size_t len) {
+    if (!decode_benchmark_io_timing || !decode_benchmark_is_bench_task()) {
+        return read_r_impl(r, fileStruct, ptr, len);
+    }
+    const uint32_t t0 = decode_benchmark_now();
+    const ssize_t ret = read_r_impl(r, fileStruct, ptr, len);
+    decode_benchmark_io_cycles += static_cast<uint32_t>(decode_benchmark_now() - t0);
+    return ret;
 }
 
 static off_t seek_r(struct _reent *r, void *fileStruct, off_t pos, int dir) {

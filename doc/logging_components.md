@@ -7,6 +7,7 @@ This file is generated automatically so don't edit it directly
 - Cheese: logging::Severity::info, src/puppy/dwarf/Cheese.cpp
 - ContactlessOffset: logging::Severity::debug, lib/Marlin/Marlin/src/feature/contactless_offset/contactless_offset.cpp
 - Core: logging::Severity::info, src/common/appmain.cpp
+- DecodeBenchmark: logging::Severity::info, src/buddy/decode_benchmark.cpp
 - DockCalibration: logging::Severity::info, src/feature/indx_dock_calibration/indx_dock_calibration.cpp
 - Dwarf: logging::Severity::info, src/puppy/dwarf/task_startup.cpp
 - Dwarf_1: logging::Severity::info, src/puppies/Dwarf.cpp

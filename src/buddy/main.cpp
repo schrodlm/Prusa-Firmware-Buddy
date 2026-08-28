@@ -10,6 +10,7 @@
 #include <buddy/fatfs.h>
 #include <buddy/usb_device.hpp>
 #include <bsod/bsod.h>
+#include "decode_benchmark.hpp"
 #include <common/st25dv64k.h>
 #include "usb_host.h"
 #include "buffered_serial.hpp"
@@ -575,6 +576,10 @@ extern "C" void main_cpp(void) {
 #endif
 
     defaultTaskHandle = create_task("marlin", app_run, TASK_PRIORITY_DEFAULT_TASK, task_stack.marlin, task_control_block.marlin);
+
+    // G-code decode benchmark mode (experiment instrumentation): only
+    // activates when /usb/bench_plan.txt exists, otherwise exits quietly.
+    decode_benchmark_init();
 
 #if HAS_POWER_PANIC()
     power_panic::check_ac_fault_at_startup();
