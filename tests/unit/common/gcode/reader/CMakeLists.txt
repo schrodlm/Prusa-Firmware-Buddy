@@ -56,6 +56,13 @@ add_executable(gcode_reader_test gcode_reader.cpp)
 target_link_libraries(gcode_reader_test gcode_reader_test_base)
 add_catch_test(gcode_reader_test)
 
+# Decode-equality checker for the G-code decoding experiment. Run manually with DECODE_EQ_REFERENCE
+# / DECODE_EQ_VARIANTS environment variables set; skips when they are absent (so it is a no-op in
+# CI).
+add_executable(decode_equality decode_equality.cpp)
+target_link_libraries(decode_equality gcode_reader_test_base catch_main Catch2::Catch2)
+target_include_directories(decode_equality PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/include)
+
 add_executable(
   gcode_info_test
   ${CMAKE_SOURCE_DIR}/src/common/gcode/gcode_info.cpp
